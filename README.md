@@ -18,8 +18,8 @@ Inspiriert von [gvzdus/dbus-mqtt-openwb](https://github.com/gvzdus/dbus-mqtt-ope
   und **Fahrzeug-Ladestand (SoC)**.
 - **Stabile openWB-SimpleAPI** (`openWB/simpleAPI/…`): in aktuellen openWB-2-Versionen
   immer aktiv, versionsstabil, robust – keine `charge_template`-Fummelei.
-  Transport **MQTT** (Standard, push; bei openWB-Benutzerverwaltung einfach
-  Zugangsdaten eintragen) oder optional **HTTP** (langsamer Fallback, siehe unten).
+  Transport **MQTT** (Standard, push; auch über TLS mit Zugangsdaten bei aktiver
+  openWB-Benutzerverwaltung) oder optional **HTTP** (langsamer Fallback, siehe unten).
 - **Mehrere Ladepunkte**: je openWB-Ladepunkt ein eigener Venus-Ladestation-Service.
   Im Web-Interface alle IDs kommagetrennt eintragen (oder im Scan mehrere anklicken) –
   jeder Ladepunkt bekommt **automatisch** eine eigene, fortlaufende VRM-Instanz ab der
@@ -44,7 +44,7 @@ Die openWB erscheint als **EVCS-Kachel** neben Netz, Lasten, PV und Batterie
 ## Voraussetzungen
 
 - Venus-OS-Gerät (entwickelt für und getestet auf dem Cerbo GX) mit **root/SSH-Zugang**
-- openWB **2.x** mit aktivem **MQTT-Broker** (Standard: Port 1883, Root-Topic `openWB`)
+- openWB **2.x** (MQTT-Broker: Port 1883, mit Benutzerverwaltung Port 8883/TLS; Root-Topic `openWB`)
 
 ## Schnellinstallation (Endnutzer)
 
@@ -73,7 +73,7 @@ verwalten (Download, Update, automatische Neuinstallation nach Firmware-Updates)
 |------|------|
 | Package name | `dbus-openwb2` |
 | GitHub user   | `teesmokr` |
-| GitHub branch/tag | `main` (oder `v2.0.4`) |
+| GitHub branch/tag | `main` (oder `v2.1.2`) |
 
 Dann **Proceed / Install**. Das mitgelieferte [`setup`](setup)-Script installiert
 `paho-mqtt`, legt die `config.ini` an und verlinkt beide Dienste.
@@ -151,8 +151,9 @@ Normalfall und braucht keine openWB-Einstellung.**
 ### Variante A – direkt mit dem openWB-Broker verbinden (empfohlen)
 
 openWB 2.x betreibt intern einen MQTT-Broker, der im Heimnetz auf **Port 1883**
-erreichbar ist. Es ist **keine Konfiguration an der openWB nötig** – einfach im
-Web-Interface eintragen:
+erreichbar ist (mit aktiver Benutzerverwaltung stattdessen Port 8883 mit TLS, siehe
+[openWB mit Benutzerverwaltung](#openwb-mit-benutzerverwaltung)). Es ist **keine
+Konfiguration an der openWB nötig** – einfach im Web-Interface eintragen:
 
 | Feld            | Wert                          |
 |-----------------|-------------------------------|
@@ -195,28 +196,51 @@ eintragen (nicht die der openWB).
 
 ## openWB mit Benutzerverwaltung
 
-Aktivierst du in der openWB die **Benutzerverwaltung**, wird der Zugriff auf den
-MQTT-Broker über **ACLs** geregelt. Es gibt **keine MQTT-An/Aus-Einstellung** –
-der unverschlüsselte Port 1883 und der TLS-Port 8883 sind dauerhaft vorhanden,
-der Zugriff verlangt dann aber **Zugangsdaten**.
+Aktivierst du in der openWB die **Benutzerverwaltung**, ändert sich der Zugang
+(geprüft gegen den openWB-Quellcode, `openWB/core`):
 
-**Empfohlener Weg:** weiter **MQTT** nutzen und einfach deine openWB-**Benutzer/
-Passwort** im Web-Interface (Datenquelle „MQTT", Felder Benutzer/Passwort) bzw.
-unter `[MQTT] username`/`password` eintragen. Das ist der schnelle Push-Weg und
-funktioniert auch mit Benutzerverwaltung.
+- Der unverschlüsselte MQTT-Port **1883 wird geschlossen**. Offen bleibt nur der
+  **TLS-Port 8883**, und der verlangt openWB-**Benutzer/Passwort**.
+- Die openWB nutzt ein **selbstsigniertes Zertifikat** – das kann der Cerbo nicht
+  prüfen, daher „Zertifikat nicht prüfen" aktivieren.
+- **HTTP** wird auf **HTTPS** umgeleitet.
 
-### HTTP-Transport (optional, langsamer Fallback, experimentell)
+**Empfohlener Weg – MQTT über TLS.** Im Web-Interface unter **1 · Verbindung**:
 
-openWB stellt dieselbe SimpleAPI **auch über HTTP** bereit (Port 80/443). MQTT-
-und HTTP-Layer laufen in der openWB **immer parallel** – die HTTP-SimpleAPI muss
-**nicht** aktiviert werden. HTTP ist aber **langsam**: jede Abfrage kostet in der
-openWB ~1–2,5 s (Prozess-Spawn), weshalb das Polling hoch stehen muss (**30 s+**).
-Zum kontinuierlichen Auslesen vieler Werte ist HTTP daher **nicht** die erste Wahl –
-nimm es nur, wenn MQTT in deinem Setup partout nicht geht.
+| Feld | Wert |
+|------|------|
+| MQTT-Port | `8883` |
+| TLS verwenden | an |
+| Zertifikat nicht prüfen | an |
+| Benutzer / Passwort | ein openWB-Benutzer |
+
+Bzw. in der `config.ini`:
+
+```ini
+[MQTT]
+broker_port = 8883
+username = ...
+password = ...
+tls_enabled = 1
+tls_insecure = 1
+```
+
+Der Benutzer braucht in der openWB **Leserechte** auf den Ladepunkt. Für die
+**Steuerung** (Start/Stopp, Strom, Modus) muss er auf die Set-Topics der SimpleAPI
+schreiben dürfen – in der openWB ist das die Rolle mit **Vollzugriff**.
+
+Der Scan sagt dir, woran es hängt: „Verbindung abgelehnt" (falscher Port),
+„TLS-Fehler" (Zertifikatsprüfung), „Anmeldung abgelehnt" (Zugangsdaten) oder
+„angemeldet, aber keine Topics" (Berechtigung).
+
+### HTTP-Transport (optional, langsamer Fallback)
+
+openWB stellt dieselbe SimpleAPI **auch über HTTP** bereit. Der Treiber fragt dann
+alle 30 s ab, statt die Werte sofort gemeldet zu bekommen – nimm HTTP nur, wenn
+MQTT in deinem Setup nicht geht.
 
 Im Web-Interface unter **1 · Verbindung** die **Datenquelle auf „HTTP-SimpleAPI"**
-umstellen, Host/Schema/Port/Authentifizierung eintragen und scannen. In der
-`config.ini`:
+umstellen, Host/Schema/Authentifizierung eintragen und scannen. In der `config.ini`:
 
 ```ini
 [SOURCE]
@@ -224,163 +248,27 @@ transport = http
 
 [HTTP]
 host = 192.168.1.50
-scheme = http
-auth_mode = userpass      ; none | userpass | token
-username = admin
+scheme = https            ; mit Benutzerverwaltung https, sonst http
+auth_mode = userpass      ; none | userpass (token nur bei älteren openWB)
+username = ...
 password = ...
-verify_tls = 1            ; bei selbstsigniertem HTTPS-Zertifikat auf 0
-poll_interval = 30        ; HTTP ist langsam -> hoch halten
+verify_tls = 0            ; selbstsigniertes Zertifikat der openWB
+poll_interval = 30
 ```
 
-> **Experimentell / noch nicht auf Hardware getestet.** Das genaue JSON-Schema von
-> `get_chargepoint_all` ist in der openWB-Doku nur als Auszug dokumentiert – das
-> Feld-Mapping ist defensiv, kann aber je nach openWB-Version abweichen.
-> Rückmeldungen (inkl. einer echten `get_chargepoint_all`-Antwort) sind willkommen.
+Benutzer/Passwort sind die normalen openWB-Zugangsdaten; sie werden im Rumpf der
+Anfrage gesendet, nicht in der URL. Bearer-Tokens gab es nur in älteren
+openWB-Versionen.
 
-
-## Datenzuordnung (openWB SimpleAPI → Venus)
-
-Gelesen aus `openWB/simpleAPI/chargepoint/<id>/…`:
-
-| Venus-D-Bus-Pfad     | SimpleAPI-Topic                                        |
-|----------------------|--------------------------------------------------------|
-| `/Ac/Power`          | `power`                                                |
-| `/Ac/L{1,2,3}/Power` | `currents/{1,2,3}` × `voltages/{1,2,3}`                 |
-| `/Ac/Energy/Forward` | `imported` (Wh → kWh, Gesamtzähler)                     |
-| `/Session/Energy`    | `imported` − Stand beim Anstecken (Sitzung)            |
-| `/Session/Time`      | Dauer seit Anstecken                                   |
-| `/ChargingTime`      | reine Ladezeit (zählt nur, während geladen wird)       |
-| `/Ac/Voltage`        | `voltages/{1,2,3}` (Mittelwert)                        |
-| `/Current`           | `currents/{1,2,3}` (Maximum)                            |
-| `/SetCurrent`        | `evse_current`                                         |
-| `/NrOfPhases`        | `phases_in_use`                                        |
-| `/Soc`               | `soc`                                                  |
-| `/Status`            | `plug_state` + `charge_state` (+ `pv` → „Warte auf Sonne") |
-| `/Mode`              | `chargemode`                                           |
-
-## Steuerung (Venus → openWB)
-
-Nur aktiv, wenn im Web-Interface **„Steuerung erlauben"** gesetzt ist
-(`[CONTROL] enabled = 1`). Verwendete SimpleAPI-Set-Topics
-(`openWB/simpleAPI/set/chargepoint/<id>/…`):
-
-| Venus-Aktion  | SimpleAPI-Set-Topic                                    |
-|---------------|--------------------------------------------------------|
-| `/StartStop`  | `chargemode` = `instant` / `stop`                      |
-| `/SetCurrent` | `chargecurrent` (auf 6…Max A begrenzt)                 |
-| `/Mode`       | `chargemode` = `instant` / `pv` / `target`             |
-
-`/MaxCurrent` ist nur ein **lokales Limit** und löst **keinen** openWB-Befehl aus.
-Ein `charge_template`-Handling ist bei der SimpleAPI **nicht nötig** – openWB
-setzt den Modus intern korrekt um.
-
-## Position (AC-Eingang 1/2, AC-Ausgang)
-
-Die **Position** legt fest, wo die Wallbox **elektrisch** im Victron-System sitzt
-(`/Position` auf dem D-Bus) – sie steuert nur, an welcher Stelle die Ladestation im
-**Energiefluss-Diagramm** von VRM/gui-v2 auftaucht, und hat **nichts** mit der
-Anzahl der Ladepunkte zu tun.
-
-| Auswahl        | `/Position` | Wann |
-|----------------|:-----------:|------|
-| AC-Eingang 1   | `1`         | **Standard** – Wallbox hängt am Netzanschluss / der Hausverteilung (typischer openWB-Fall) |
-| AC-Eingang 2   | `2`         | nur bei einem zweiten AC-Eingang am Multiplus/Quattro |
-| AC-Ausgang     | `0`         | Wallbox hängt **hinter** dem Wechselrichter (an dessen AC-Out) |
-
-Der Wert beeinflusst nur die **Darstellung**, nicht die Messwerte. Im Zweifel bei
-**AC-Eingang 1** belassen.
-
-## Name der Ladestation (EVCS-Kachel)
-
-Der Gerätename wird im Web-Interface unter **„Gerätename"** gesetzt
-(`[DEFAULT] device_name`) und landet auf dem D-Bus als `/CustomName`.
-
-Wichtig zu wissen: Auf der **Übersichts-Kachel** (Dashboard/„Zuhause") zeigt
-Victrons GUI **fest den Text „EVCS"** an – dieser Titel ist in `gui-v2`
-hardcodiert (`components/widgets/EvcsWidget.qml`) und lässt sich vom Treiber aus
-**nicht** ändern; das gilt für jede Ladestation, auch Victrons eigene.
-
-Der konfigurierte Name (z. B. `openWB`) erscheint dafür an allen Stellen, die
-`device.name` verwenden:
-
-- in der **EVCS-Steuerkarte** (Kachel antippen)
-- in **Einstellungen → Geräteliste**
-- auf der **Gerätedetailseite**
-
-Dort kann der Name auch direkt in der GX-Oberfläche geändert werden
-(**Geräteliste → Ladestation → Name**); Venus speichert das dauerhaft.
-
-## Wo wird die Ladestation angezeigt?
-
-Venus OS hat zwei Oberflächen – das ist wichtig, um Verwirrung zu vermeiden:
-
-| Oberfläche | Zeigt die openWB als EVCS-Kachel? |
-|------------|-----------------------------------|
-| **VRM-App / VRM-Portal** → Übersicht (*gui-v2*) | **Ja** |
-| **Neue lokale UI** (*gui-v2*, Browser `http://<venus-ip>/`) → **Übersicht** | **Ja** |
-| Neue UI → **Kurzansicht** (Brief-Seite) | **Nein** – nur Batterie + Solar/Netz/Lasten |
-| **Klassische Remote Console** (*gui-v1*) | **Nein** – zeigt nur Netz/PV/Lasten/Batterie |
-
-> In der neuen UI (gui-v2) unten auf **„Übersicht"** tippen – die EVCS-Kachel
-> liegt auf der Übersichts-Seite, **nicht** auf der „Kurzansicht".
-
-Dass die **klassische Remote-Console-Übersicht keine EV-Ladestationen** im
-Flussdiagramm darstellt, ist eine
-[bestätigte Einschränkung von Victron](https://www.victronenergy.com/blog/2022/09/13/venus-os-v2-90-generator-controls-in-vrm-remote-ve-can-rv-c-venus-os-large-and-more/)
-(„the local remote console does not show EV chargers"), **kein Fehler dieses
-Treibers**.
-
-Die Ladestation ist trotzdem überall vorhanden: in der **Geräteliste**
-(auch in der klassischen GUI unter *Settings → Device List*), in der **VRM-App**
-und in der neuen **gui-v2**-Oberfläche.
-
-## Fahrzeug-Ladestand (SoC)
-
-Der Treiber liest den SoC aus openWB und legt ihn als `/Soc` auf den D-Bus –
-im **Web-Interface** (Live-Status) wird er angezeigt.
-
-Die **Venus-EVCS-Kachel selbst zeigt keinen SoC an**: Victrons EVCS-Anzeige
-liest nur `/Session/Energy`, `/Status`, `/Mode` und `/Session/Time` – ein
-SoC-Feld gibt es dort nicht. Das ist eine Grenze der Victron-Oberfläche, kein
-Fehler des Treibers.
-
-Der Wert ist aber nutzbar – z. B. über die **Venus-MQTT-API**:
-
-```
-N/<vrm-id>/evcharger/<instanz>/Soc
-```
-
-Damit lässt er sich in **Node-RED**, **Home Assistant** oder einem eigenen
-VRM-Widget verwenden.
-
-## Betrieb
-
-```bash
-# Treiber-Log
-tail -f /var/log/dbus-openwb2/current | tai64nlocal
-# Web-Log
-tail -f /var/log/dbus-openwb2-web/current | tai64nlocal
-# Status
-svstat /service/dbus-openwb2 /service/dbus-openwb2-web
-# Neustart
-bash /data/etc/dbus-openwb2/restart.sh
-```
-
-Der Log-Viewer im Web-Interface zeigt dasselbe Treiber-Log direkt im Browser.
-Die Logs liegen bewusst im tmpfs (`/var/log`), das schont bei Crash-Schleifen
-die eMMC.
-
-## Deinstallation
-
-```bash
-bash /data/etc/dbus-openwb2/uninstall.sh
-```
+> **Nicht auf echter Hardware getestet.** Der HTTP-Transport ist gegen den
+> openWB-Quellcode und einen nachgebauten Testserver geprüft, nicht gegen jede
+> openWB-Version. Rückmeldungen sind willkommen.
 
 ## Sicherheit
 
 Das Web-Interface ist für das **lokale Heimnetz** gedacht:
 
-- Optionaler **Passwortschutz** (HTTP Basic Auth), Passwort nur als SHA-256-Hash
+- Optionaler **Passwortschutz** (HTTP Basic Auth), Passwort nur als gesalzener Hash (PBKDF2)
   in der (auf `600` gesetzten) `config.ini`. Ohne gesetztes Passwort ist das
   Interface im LAN offen – für ein reines Heimnetz üblich.
 - Schutz gegen **CSRF** (POST verlangt JSON-Content-Type + eigenen Header und

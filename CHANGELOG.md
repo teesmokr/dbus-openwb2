@@ -1,5 +1,47 @@
 # Changelog
 
+## [2.1.2] – 2026-12-22
+
+Schwerpunkt: openWB mit aktiver **Benutzerverwaltung** ([#11](https://github.com/teesmokr/dbus-openwb2/issues/11)).
+Geprüft gegen den openWB-Quellcode und automatische Tests, **nicht** auf echter Hardware.
+
+### Korrigiert
+- **MQTT über TLS im Web-Interface einstellbar** („TLS verwenden", „Zertifikat nicht
+  prüfen"). Bei aktiver Benutzerverwaltung schließt die openWB Port 1883; offen ist
+  nur Port 8883 mit TLS und einem selbstsignierten Zertifikat. Bisher konnte weder
+  der Scan TLS sprechen noch der Treiber ein selbstsigniertes Zertifikat akzeptieren
+  (neu: `[MQTT] tls_insecure`).
+- **Scan meldet die echte Ursache.** Statt pauschal „Verbunden, aber keine
+  SimpleAPI-Topics" unterscheidet er jetzt: Verbindung abgelehnt, TLS-Fehler,
+  Anmeldung abgelehnt, keine Antwort vom Broker, angemeldet aber keine Daten.
+- **HTTP: keine Phantom-Ladepunkte mehr.** Die openWB beantwortet jede Ladepunkt-ID
+  mit Standardwerten, auch wenn es den Ladepunkt nicht gibt. Der Scan fragt jetzt
+  die Komponentenliste ab bzw. übernimmt nur Ladepunkte, die die openWB kennt.
+- **HTTP: eine Abfrage je Ladepunkt statt bis zu 15.** Das entfernt auch die
+  Einzelabfragen, bei denen ältere openWB-Versionen „nicht angesteckt" falsch
+  melden konnten (mögliche Ursache für Status „Getrennt").
+- **HTTP blockiert den Treiber nicht mehr.** Polling und Steuerbefehle laufen in
+  eigenen Threads statt in der D-Bus-Hauptschleife; der Watchdog richtet sich nach
+  dem Poll-Intervall.
+- HTTP-Fehler sind verständlich (401 Zugangsdaten, 403 Berechtigung, TLS, nicht
+  erreichbar); ein konfigurierter, der openWB unbekannter Ladepunkt wird im Log gemeldet.
+- `transport = http` verlangt keine MQTT-Broker-Adresse mehr.
+- MQTT-Benutzername wird auch ohne Passwort gesendet.
+- Doku korrigiert: Mit Benutzerverwaltung bleibt Port 1883 **nicht** erreichbar
+  (anders als in 2.1.1 beschrieben).
+
+### Sicherheit
+- HTTP-Zugangsdaten der openWB werden im Rumpf der Anfrage gesendet, nicht mehr in der URL.
+- Web-Interface-Passwort als **gesalzener PBKDF2-Hash**; bestehende Passwörter
+  funktionieren weiter und werden beim nächsten Ändern umgestellt.
+- **Anmelde-Bremse**: nach 5 Fehlversuchen 60 s Sperre für die Adresse.
+
+### Intern
+- Versionsnummer kommt überall aus der `version`-Datei.
+- Status- und Sitzungslogik in `openwb_logic.py` ausgelagert; **automatische Tests**
+  (`tests/`) für Ladezeit/Sitzung, HTTP-Transport und Passwortschutz, laufen in der CI.
+- CI prüft jetzt alle Python-Dateien; Releases bekommen ein ZIP als Anhang.
+
 ## [2.1.1] – 2026-10-15
 
 ### Korrigiert (Doku & Defaults nach Community-Feedback aus dem openWB-Forum)

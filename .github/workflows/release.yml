@@ -55,7 +55,11 @@ jobs:
           printf '%s\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
 
           # Release anlegen (Tag wird dabei auf dem aktuellen Commit erstellt)
-          gh release create "$TAG" \
+          # Installations-ZIP (ohne .git/.github) als Asset anhaengen
+          ZIP="$RUNNER_TEMP/dbus-openwb2-$TAG.zip"
+          git archive --format=zip --prefix=dbus-openwb2/ -o "$ZIP" "$GITHUB_SHA"
+
+          gh release create "$TAG" "$ZIP" \
             --target "$GITHUB_SHA" \
             --title "$TAG" \
             --notes-file "$RUNNER_TEMP/notes.md"

@@ -3,71 +3,51 @@
 """
 openwb_http.py  --  Optionaler HTTP-Transport fuer die openWB-SimpleAPI.
 
-Hintergrund: Der Standard-Transport dieses Treibers ist MQTT (openWB-Broker auf
-Port 1883, anonym). Sobald in der openWB die **Benutzerverwaltung** aktiviert
-wird, schaltet openWB den unverschluesselten MQTT-Listener auf 1883 ab -> der
-Scan/Treiber bekommt "Connection refused". Die openWB bietet dieselbe SimpleAPI
-aber zusaetzlich ueber **HTTP** an (muss in der openWB manuell aktiviert werden),
-mit Authentifizierung ueber Bearer-Token oder Benutzer/Passwort. Dieser Transport
-funktioniert damit auch bei aktiver Benutzerverwaltung.
+Der Standard-Transport dieses Treibers ist MQTT. Die openWB bietet dieselbe
+SimpleAPI zusaetzlich ueber HTTP an; dieser Transport ist ein langsamerer
+Fallback (Polling statt Push).
 
 Nur Python-Standardbibliothek (urllib/ssl/json) -> keine zusaetzliche Abhaengigkeit.
 
-Endpoint (laut openWB-Wiki, 2.1.9/2.2.0):
+Schnittstelle (gegen openWB/core, Verzeichnis simpleAPI, geprueft):
   http(s)://<ip>/openWB/simpleAPI/simpleapi.php
-  Lesen : GET  ?get_chargepoint_all=<id>            -> verschachteltes JSON
-          GET  ?get_chargepoint_<feld>=<id>&raw=true -> Rohwert
-  Setzen: POST set_chargemode=<mode>&chargepoint_nr=<id>
-          POST chargecurrent=<A>&chargepoint_nr=<id>
-  Auth  : Header 'Authorization: Bearer <token>'  ODER  Felder username/password
+  Lesen : ?get_chargepoint_all=<id>  -> {"chargepoint_<id>": {...alle Felder...}}
+          ?list_components           -> {"chargepoint": [ids], ...} (neuere openWB)
+  Setzen: set_chargemode=<mode>&chargepoint_nr=<id>
+          chargecurrent=<A>&chargepoint_nr=<id>
+  Auth  : Parameter username/password = normale openWB-Zugangsdaten
+          (bei aktiver Benutzerverwaltung; dann leitet die openWB HTTP auf HTTPS um).
+          Bearer-Token gab es nur in aelteren openWB-Versionen und wird von
+          neueren ignoriert.
 
-ACHTUNG (experimentell): Das genaue JSON-Schema von get_chargepoint_all ist in
-der openWB-Doku nur als Auszug dokumentiert. Das Mapping unten ist defensiv
-(mehrere moegliche Schluesselnamen, Einzel-Getter als Fallback) und sollte gegen
-eine echte openWB mit aktivierter HTTP-SimpleAPI verifiziert werden.
+Wichtig: get_chargepoint_all liefert fuer JEDE ID ein vollstaendiges Objekt mit
+Standardwerten (Leistung 0, state_str "Unbekannt" ...), auch wenn es den
+Ladepunkt gar nicht gibt. Ob ein Ladepunkt existiert, erkennt man daher nur an
+config_name (bzw. list_components) -- nicht daran, dass "irgendetwas" zurueckkommt.
 """
 
 import ssl
 import json
-import socket
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
 DEFAULT_PATH = "/openWB/simpleAPI/simpleapi.php"
+PROBE_IDS = tuple(range(0, 9))   # Fallback-Suche, wenn list_components fehlt
 
-# Felder, die wir pro Ladepunkt brauchen -> SimpleAPI-GET-Parametername (Einzel-Getter)
-_SCALAR_GETTERS = {
-    "power":         "get_chargepoint_power",
-    "imported":      "get_chargepoint_imported",
-    "soc":           "get_chargepoint_soc",
-    "plug_state":    "get_chargepoint_plug_state",
-    "charge_state":  "get_chargepoint_charge_state",
-    "phases_in_use": "get_chargepoint_phases_in_use",
-    "evse_current":  "get_chargepoint_evse_current",
-    "chargemode":    "get_chargepoint_chargemode",
-}
-# Per-Phase-Getter als Fallback, falls get_chargepoint_all keine Arrays liefert
-_PHASE_GETTERS = {
-    "currents": ("get_chargepoint_current_p1", "get_chargepoint_current_p2",
-                 "get_chargepoint_current_p3"),
-    "voltages": ("get_chargepoint_voltage_p1", "get_chargepoint_voltage_p2",
-                 "get_chargepoint_voltage_p3"),
-}
-# Moegliche Schluesselnamen im get_chargepoint_all-JSON (defensiv)
-_ALL_KEYS = {
-    "power":         ("power",),
-    "imported":      ("imported",),
-    "currents":      ("currents",),
-    "voltages":      ("voltages",),
-    "soc":           ("soc",),
-    "plug_state":    ("plug_state", "plugged"),
-    "charge_state":  ("charge_state", "charging"),
-    "phases_in_use": ("phases_in_use", "phases"),
-    "evse_current":  ("evse_current",),
-    "chargemode":    ("chargemode",),
-    "state_str":     ("state_str",),
-}
+# Felder, die der Treiber aus get_chargepoint_all uebernimmt
+_FIELDS = ("power", "imported", "currents", "voltages", "soc", "plug_state",
+           "charge_state", "phases_in_use", "evse_current", "chargemode",
+           "state_str", "config_name")
+
+
+class OpenWBHttpError(Exception):
+    """Verstaendliche Fehlermeldung fuer Log und Web-Interface."""
+
+    def __init__(self, msg, denied=False):
+        super().__init__(msg)
+        self.denied = denied   # True: openWB hat Anmeldung/Berechtigung abgelehnt
 
 
 def _num(v, default=None):
@@ -88,10 +68,43 @@ def truthy(v):
     return str(v).strip().lower() in ("1", "true", "on", "yes")
 
 
+def parse_chargepoint(data, cp_id):
+    """Macht aus der Antwort auf get_chargepoint_all ein normalisiertes Dict.
+
+    Liefert None, wenn die Antwort kein Ladepunkt-Objekt enthaelt. Das Feld
+    'exists' sagt, ob die openWB diesen Ladepunkt wirklich kennt.
+    """
+    if not isinstance(data, dict):
+        return None
+    inner = data.get("chargepoint_%s" % cp_id)
+    if not isinstance(inner, dict):
+        return None
+    out = {k: inner.get(k) for k in _FIELDS}
+    state = str(inner.get("state_str") or "").strip()
+    out["exists"] = bool(inner.get("config_name")) or state not in ("", "Unbekannt")
+    return out
+
+
+def parse_component_ids(data):
+    """Ladepunkt-IDs aus der Antwort auf list_components (oder None)."""
+    if not isinstance(data, dict):
+        return None
+    for key, val in data.items():
+        if "chargepoint" in str(key).lower() and isinstance(val, list):
+            ids = []
+            for x in val:
+                try:
+                    ids.append(int(x))
+                except (ValueError, TypeError):
+                    pass
+            return sorted(set(ids))
+    return None
+
+
 class OpenWBHttp:
     def __init__(self, host, scheme="http", port=None, path=DEFAULT_PATH,
                  auth_mode="none", token="", username="", password="",
-                 verify_tls=True, timeout=5.0):
+                 verify_tls=True, timeout=8.0):
         self.scheme = (scheme or "http").strip().lower()
         self.host = (host or "").strip().rstrip("/")
         # host darf bereits ein voller URL sein ("http://1.2.3.4") -> tolerieren
@@ -109,6 +122,10 @@ class OpenWBHttp:
         self.password = password or ""
         self.verify_tls = bool(verify_tls)
         self.timeout = float(timeout)
+        # Zugangsdaten bevorzugt im POST-Body senden (nicht in der URL, die in
+        # Server-Logs landet). Nimmt die openWB das nicht an, wird einmalig auf
+        # GET umgestellt.
+        self._post_reads = True
 
     # ---- URL / HTTP ----
     def _base(self):
@@ -120,11 +137,10 @@ class OpenWBHttp:
     def _ctx(self):
         if self.scheme != "https":
             return None
-        if self.verify_tls:
-            return ssl.create_default_context()
         ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        if not self.verify_tls:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
         return ctx
 
     def _auth_headers(self):
@@ -137,114 +153,134 @@ class OpenWBHttp:
             return {"username": self.username, "password": self.password}
         return {}
 
+    def _open(self, req):
+        try:
+            with urlopen(req, timeout=self.timeout, context=self._ctx()) as r:
+                return r.read().decode("utf-8", "ignore")
+        except HTTPError as e:
+            if e.code == 401:
+                raise OpenWBHttpError("Anmeldung abgelehnt (HTTP 401) - Benutzer/Passwort pruefen.",
+                                      denied=True)
+            if e.code == 403:
+                raise OpenWBHttpError("Zugriff verweigert (HTTP 403) - dem openWB-Benutzer "
+                                      "fehlt die Berechtigung fuer diesen Ladepunkt.", denied=True)
+            raise OpenWBHttpError("openWB antwortet mit HTTP %d." % e.code)
+        except ssl.SSLError as e:
+            raise OpenWBHttpError("TLS-Fehler (%s) - bei selbstsigniertem Zertifikat "
+                                  "'TLS-Zertifikat pruefen' abschalten." % e)
+        except URLError as e:
+            if isinstance(e.reason, ssl.SSLError):
+                raise OpenWBHttpError("TLS-Fehler (%s) - bei selbstsigniertem Zertifikat "
+                                      "'TLS-Zertifikat pruefen' abschalten." % e.reason)
+            raise OpenWBHttpError("openWB nicht erreichbar (%s)." % e.reason)
+        except OSError as e:   # Timeout u. a.
+            raise OpenWBHttpError("openWB nicht erreichbar (%s)." % e)
+
     def _get(self, params):
-        q = dict(params)
-        q.update(self._auth_params())
-        url = self._base() + "?" + urlencode(q)
-        req = Request(url, headers=self._auth_headers(), method="GET")
-        with urlopen(req, timeout=self.timeout, context=self._ctx()) as r:
-            return r.read().decode("utf-8", "ignore")
+        url = self._base() + "?" + urlencode(params)
+        return self._open(Request(url, headers=self._auth_headers(), method="GET"))
 
     def _post(self, data):
-        d = dict(data)
-        d.update(self._auth_params())
-        body = urlencode(d).encode("utf-8")
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
         headers.update(self._auth_headers())
-        url = self._base()
-        req = Request(url, data=body, headers=headers, method="POST")
-        with urlopen(req, timeout=self.timeout, context=self._ctx()) as r:
-            return r.read().decode("utf-8", "ignore")
+        return self._open(Request(self._base(), data=urlencode(data).encode("utf-8"),
+                                  headers=headers, method="POST"))
 
-    def _get_raw(self, getter, cp_id):
-        """Einzelwert ueber &raw=true holen (fuer Fallback / Scan-Probe)."""
-        txt = self._get({getter: cp_id, "raw": "true"}).strip()
-        return txt
+    def _read(self, params, parse):
+        """Leseabfrage; 'parse' macht aus dem JSON das Ergebnis (None = unbrauchbar).
+
+        Mit Zugangsdaten zuerst per POST (Passwort nicht in der URL). Liefert die
+        openWB darauf nichts Brauchbares, wird dauerhaft auf GET umgestellt.
+        """
+        q = dict(params)
+        q.update(self._auth_params())
+        if self._auth_params() and self._post_reads:
+            try:
+                res = parse(json.loads(self._post(q)))
+            except ValueError:
+                res = None
+            except OpenWBHttpError as e:
+                if e.denied:
+                    raise
+                res = None   # z. B. POST nicht unterstuetzt -> GET versuchen
+            if res is not None:
+                return res
+            self._post_reads = False
+        txt = self._get(q)
+        try:
+            return parse(json.loads(txt))
+        except ValueError:
+            raise OpenWBHttpError("Unerwartete Antwort der openWB (kein JSON): %r" % txt[:80])
 
     # ---- Lesen ----
     def read_chargepoint(self, cp_id):
-        """Liest einen Ladepunkt und liefert ein normalisiertes Dict.
+        """Liest einen Ladepunkt mit EINER Abfrage. Normalisiertes Dict oder None."""
+        return self._read({"get_chargepoint_all": cp_id},
+                          lambda data: parse_chargepoint(data, cp_id))
 
-        Strategie: ein get_chargepoint_all (1 Request), fehlende Felder per
-        Einzel-Getter nachladen. Gibt None zurueck, wenn gar nichts lesbar war.
-        """
-        out = {k: None for k in _ALL_KEYS}
-        got_any = False
-
-        # 1) get_chargepoint_all -> verschachteltes JSON
+    def list_ids(self):
+        """Ladepunkt-IDs ueber list_components (neuere openWB); None wenn unbekannt."""
         try:
-            raw = self._get({"get_chargepoint_all": cp_id})
-            data = json.loads(raw)
-            inner = None
-            if isinstance(data, dict):
-                inner = data.get("chargepoint_%s" % cp_id)
-                if inner is None:
-                    # erstes dict-Value als Fallback (Schema evtl. anders)
-                    for v in data.values():
-                        if isinstance(v, dict):
-                            inner = v
-                            break
-            if isinstance(inner, dict):
-                for field, keys in _ALL_KEYS.items():
-                    for k in keys:
-                        if k in inner and inner[k] is not None:
-                            out[field] = inner[k]
-                            got_any = True
-                            break
-        except (URLError, HTTPError, ValueError, socket.timeout):
-            pass
+            return self._read({"list_components": "1"}, parse_component_ids)
+        except OpenWBHttpError:
+            return None
 
-        # 2) Fehlende Skalare per Einzel-Getter (raw=true)
-        for field, getter in _SCALAR_GETTERS.items():
-            if out[field] is None:
-                try:
-                    val = self._get_raw(getter, cp_id)
-                    if val not in (None, ""):   # leere Antwort = Feld/ID nicht vorhanden
-                        out[field] = val
-                        got_any = True
-                except (URLError, HTTPError, ValueError, socket.timeout):
-                    pass
+    def scan(self, probe_ids=PROBE_IDS):
+        """Sucht die vorhandenen Ladepunkte.
 
-        # 3) currents/voltages ggf. per Per-Phase-Getter
-        for field, getters in _PHASE_GETTERS.items():
-            if not isinstance(out[field], (list, tuple)):
-                vals = []
-                for g in getters:
-                    try:
-                        vals.append(_num(self._get_raw(g, cp_id), 0.0))
-                    except (URLError, HTTPError, ValueError, socket.timeout):
-                        vals.append(0.0)
-                if any(v for v in vals):
-                    out[field] = vals
-                    got_any = True
-
-        return out if got_any else None
-
-    def scan(self, probe_ids=range(1, 9)):
-        """Sucht vorhandene Ladepunkte, indem IDs 1..8 probiert werden.
-
-        openWB kennt ueber HTTP keine 'liste alle IDs'-Abfrage; wir probieren
-        daher eine kleine Menge IDs und melden die, die Daten liefern.
+        Bevorzugt list_components. Aeltere openWB kennen das nicht; dann werden
+        wenige IDs parallel probiert und nur die uebernommen, die die openWB
+        wirklich kennt (config_name gesetzt).
         """
+        ids = self.list_ids()
+        only_existing = ids is None
+        if ids is None:
+            ids = list(probe_ids)
+        if not ids:
+            return {}
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(self._safe_read, ids))
+        errors = [r for r in results if isinstance(r, OpenWBHttpError)]
+        if errors and len(errors) == len(results):
+            raise errors[0]   # nichts lesbar -> echte Ursache melden
         found = {}
-        for cp_id in probe_ids:
-            d = self.read_chargepoint(cp_id)
-            if d is not None:
-                found[str(cp_id)] = {
-                    "power": d.get("power"),
-                    "imported": d.get("imported"),
-                    "plug_state": d.get("plug_state"),
-                    "charge_state": d.get("charge_state"),
-                    "evse_current": d.get("evse_current"),
-                    "phases_in_use": d.get("phases_in_use"),
-                    "chargemode": d.get("chargemode"),
-                    "soc": _num(d.get("soc")),
-                }
+        for cp_id, d in zip(ids, results):
+            if not isinstance(d, dict) or (only_existing and not d.get("exists")):
+                continue
+            found[str(cp_id)] = {
+                "power": d.get("power"),
+                "imported": d.get("imported"),
+                "plug_state": d.get("plug_state"),
+                "charge_state": d.get("charge_state"),
+                "evse_current": d.get("evse_current"),
+                "phases_in_use": d.get("phases_in_use"),
+                "chargemode": d.get("chargemode"),
+                "soc": _num(d.get("soc")),
+                "name": d.get("config_name"),
+            }
         return found
 
+    def _safe_read(self, cp_id):
+        try:
+            return self.read_chargepoint(cp_id)
+        except OpenWBHttpError as e:
+            return e
+
     # ---- Schreiben (Steuerung) ----
+    def _write(self, data):
+        d = dict(data)
+        d.update(self._auth_params())
+        txt = self._post(d)
+        try:
+            res = json.loads(txt)
+        except ValueError:
+            return txt
+        if isinstance(res, dict) and res.get("success") is False:
+            raise OpenWBHttpError("openWB lehnt den Befehl ab: %s" % res.get("message"))
+        return res
+
     def set_chargemode(self, cp_id, mode):
-        return self._post({"set_chargemode": mode, "chargepoint_nr": cp_id})
+        return self._write({"set_chargemode": mode, "chargepoint_nr": cp_id})
 
     def set_current(self, cp_id, amps):
-        return self._post({"chargecurrent": amps, "chargepoint_nr": cp_id})
+        return self._write({"chargecurrent": amps, "chargepoint_nr": cp_id})

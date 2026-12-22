@@ -17,8 +17,10 @@ Alle Grafiken sind eingebettetes SVG -> keine externen Requests (offline-faehig)
 """
 
 import os
+import ssl
 import json
 import time
+import threading
 import hmac
 import base64
 import hashlib
@@ -88,7 +90,7 @@ DEFAULTS = {
     "WEB":     {"port": "8088", "username": "admin", "password_hash": ""},
     "MQTT":    {"broker_address": "IP_ADDR_OR_FQDN", "broker_port": "1883",
                 "username": "", "password": "", "tls_enabled": "0",
-                "mqtt_root": "openWB"},
+                "tls_insecure": "0", "mqtt_root": "openWB"},
     "SOURCE":  {"transport": "mqtt"},
     "HTTP":    {"host": "", "scheme": "http", "port": "",
                 "path": "/openWB/simpleAPI/simpleapi.php", "auth_mode": "none",
@@ -144,8 +146,33 @@ def write_config(data):
 # --------------------------------------------------------------------------
 # Passwortschutz (optional, HTTP Basic Auth)
 # --------------------------------------------------------------------------
-def hash_pw(plain):
-    return hashlib.sha256(plain.encode("utf-8")).hexdigest()
+PBKDF2_ITER = 60000
+_auth_ok = {}          # (gespeicherter Hash, Fingerabdruck der Anmeldung) -> True
+_auth_fail = {}        # IP -> (Fehlversuche, gesperrt bis)
+_auth_lock = threading.Lock()
+MAX_FAILS = 5
+LOCK_SECONDS = 60
+
+
+def hash_pw(plain, salt=None):
+    """Passwort-Hash mit Salt: pbkdf2$<runden>$<salt-hex>$<hash-hex>."""
+    salt = salt if salt is not None else os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt, PBKDF2_ITER)
+    return "pbkdf2$%d$%s$%s" % (PBKDF2_ITER, salt.hex(), dk.hex())
+
+
+def verify_pw(plain, stored):
+    """Prueft gegen den gespeicherten Hash (neu: pbkdf2, alt: SHA-256 ohne Salt)."""
+    if stored.startswith("pbkdf2$"):
+        try:
+            _, rounds, salt_hex, hash_hex = stored.split("$")
+            dk = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"),
+                                     bytes.fromhex(salt_hex), int(rounds))
+        except ValueError:
+            return False
+        return hmac.compare_digest(dk.hex(), hash_hex)
+    legacy = hashlib.sha256(plain.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(legacy, stored)
 
 
 def auth_settings():
@@ -157,26 +184,70 @@ def check_credentials(user, pw):
     cfg_user, cfg_hash = auth_settings()
     if not cfg_hash:
         return True  # Schutz nicht aktiv
-    ok_user = hmac.compare_digest(user or "", cfg_user or "")
-    ok_pw = hmac.compare_digest(hash_pw(pw or ""), cfg_hash)
-    return ok_user and ok_pw
+    if not hmac.compare_digest(user or "", cfg_user or ""):
+        return False
+    # Der Browser schickt die Anmeldung bei jeder Anfrage mit. Das (absichtlich
+    # langsame) PBKDF2 wird deshalb nur einmal je Anmeldung gerechnet.
+    key = (cfg_hash, hashlib.sha256(("%s\0%s" % (user, pw)).encode("utf-8")).hexdigest())
+    if _auth_ok.get(key):
+        return True
+    if verify_pw(pw or "", cfg_hash):
+        with _auth_lock:
+            _auth_ok.clear()
+            _auth_ok[key] = True
+        return True
+    return False
+
+
+def login_blocked(ip):
+    with _auth_lock:
+        fails, until = _auth_fail.get(ip, (0, 0))
+        return fails >= MAX_FAILS and time.time() < until
+
+
+def login_failed(ip):
+    with _auth_lock:
+        fails, until = _auth_fail.get(ip, (0, 0))
+        if fails >= MAX_FAILS and time.time() >= until:
+            fails = 0   # Sperre abgelaufen
+        _auth_fail[ip] = (fails + 1, time.time() + LOCK_SECONDS)
+        if len(_auth_fail) > 500:
+            _auth_fail.clear()
+
+
+def login_ok(ip):
+    with _auth_lock:
+        _auth_fail.pop(ip, None)
 
 
 # --------------------------------------------------------------------------
 # openWB live scannen
 # --------------------------------------------------------------------------
-def scan_openwb(broker, port, user, password, root, duration=4.0):
+MQTT_RC_TEXT = {
+    1: "Protokollversion vom Broker abgelehnt",
+    2: "Client-ID abgelehnt",
+    3: "Broker nicht verfuegbar",
+    4: "Benutzer oder Passwort falsch",
+    5: "nicht berechtigt - Benutzer/Passwort pruefen",
+}
+
+
+def scan_openwb(broker, port, user, password, root, tls=False, tls_insecure=False,
+                duration=4.0):
     """Verbindet kurz mit dem openWB-Broker und sammelt Ladepunkte aus der
     stabilen SimpleAPI (openWB/simpleAPI/chargepoint/<id>/...)."""
     result = {"ok": False, "error": None, "chargepoints": {}}
     root = (root or "openWB").rstrip("/")
     found = {}  # cp -> {sub: payload}
+    state = {"connected": False}
 
     def _on_connect(cli, u, flags, rc):
         if rc == 0:
+            state["connected"] = True
             cli.subscribe(root + "/simpleAPI/chargepoint/#", qos=0)
         else:
-            result["error"] = "Connect rc=%s (Auth/Netzwerk pruefen)" % rc
+            result["error"] = "MQTT-Anmeldung abgelehnt: %s (rc=%s)." % (
+                MQTT_RC_TEXT.get(rc, "unbekannter Grund"), rc)
 
     def _on_message(cli, u, msg):
         parts = msg.topic.split("/")
@@ -191,18 +262,37 @@ def scan_openwb(broker, port, user, password, root, duration=4.0):
         found.setdefault(cp, {})[sub] = msg.payload.decode("utf-8", "ignore")
 
     try:
+        port = int(port)
         cli = make_mqtt_client("openwb2-webscan-%s" % uuid.uuid4().hex[:8])
         cli.on_connect = _on_connect
         cli.on_message = _on_message
-        if user and password:
-            cli.username_pw_set(user, password)
-        cli.connect(broker, int(port), keepalive=10)
+        if user:
+            cli.username_pw_set(user, password or None)
+        if tls:
+            if tls_insecure:
+                cli.tls_set(cert_reqs=ssl.CERT_NONE)
+                cli.tls_insecure_set(True)
+            else:
+                cli.tls_set()
+        cli.connect(broker, port, keepalive=10)
         cli.loop_start()
         time.sleep(duration)
         cli.loop_stop()
         cli.disconnect()
+    except ssl.SSLError as e:
+        if isinstance(e, ssl.SSLCertVerificationError):
+            result["error"] = ("Das TLS-Zertifikat der openWB laesst sich nicht pruefen (selbstsigniert) - "
+                               "'Zertifikat nicht pruefen' aktivieren.")
+        else:
+            result["error"] = ("TLS-Fehler (%s). Port %d spricht vermutlich kein TLS - "
+                               "TLS abschalten oder Port 8883 verwenden." % (e, port))
+        return result
+    except ConnectionRefusedError:
+        result["error"] = ("Verbindung abgelehnt (Port %d). Bei aktiver openWB-Benutzerverwaltung "
+                           "ist nur Port 8883 mit TLS offen." % port)
+        return result
     except Exception as e:  # noqa: BLE001
-        result["error"] = str(e)
+        result["error"] = "Keine Verbindung zum Broker: %s" % e
         return result
 
     def _num(v):
@@ -222,13 +312,22 @@ def scan_openwb(broker, port, user, password, root, duration=4.0):
             "chargemode": d.get("chargemode"),
             "soc": _num(d.get("soc")),
         }
-    result["ok"] = result["error"] is None
-    if result["ok"] and not result["chargepoints"]:
-        result["error"] = ("Verbunden, aber keine SimpleAPI-Topics empfangen. "
-                           "Die SimpleAPI (openWB/simpleAPI/...) ist in aktuellen "
-                           "openWB-2-Versionen immer aktiv – bitte die openWB "
-                           "aktualisieren. (Root-Topic Standard: 'openWB'.)")
-        result["ok"] = False
+    if result["error"]:
+        return result
+    if not state["connected"]:
+        result["error"] = (
+            "Der Broker hat nicht geantwortet (keine MQTT-Anmeldung zustande gekommen). "
+            + ("TLS ist aktiv - ist das wirklich der TLS-Port (8883)?" if tls else
+               "Ist das ein TLS-Port (8883)? Dann 'TLS verwenden' aktivieren."))
+        return result
+    if not result["chargepoints"]:
+        result["error"] = (
+            "Verbunden und angemeldet, aber keine SimpleAPI-Topics empfangen. "
+            "Moegliche Ursachen: dem openWB-Benutzer fehlt die Leseberechtigung, das "
+            "Root-Topic stimmt nicht (Standard 'openWB'), oder die openWB ist zu alt "
+            "fuer die SimpleAPI.")
+        return result
+    result["ok"] = True
     return result
 
 
@@ -254,10 +353,9 @@ def scan_openwb_http(host, scheme, port, path, auth_mode, token, username, passw
         return result
     result["ok"] = result["error"] is None
     if result["ok"] and not result["chargepoints"]:
-        result["error"] = ("Verbunden, aber keine Ladepunkte ueber HTTP gefunden. "
-                           "Ist die HTTP-SimpleAPI in der openWB aktiviert und die "
-                           "Authentifizierung korrekt? (Pfad-Standard: "
-                           "/openWB/simpleAPI/simpleapi.php)")
+        result["error"] = ("Die openWB antwortet, meldet aber keinen Ladepunkt. "
+                           "Zugangsdaten und Berechtigungen des openWB-Benutzers pruefen "
+                           "(Pfad-Standard: /openWB/simpleAPI/simpleapi.php).")
         result["ok"] = False
     return result
 
@@ -361,8 +459,19 @@ class Handler(BaseHTTPRequestHandler):
                 user, _, pw = base64.b64decode(auth[6:]).decode("utf-8").partition(":")
             except Exception:  # noqa: BLE001
                 user = pw = ""
+        ip = self.client_address[0]
+        if login_blocked(ip):
+            self.send_response(429)
+            self.send_header("Retry-After", str(LOCK_SECONDS))
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error":"Zu viele Fehlversuche - bitte kurz warten"}')
+            return False
         if check_credentials(user, pw):
+            login_ok(ip)
             return True
+        if auth:
+            login_failed(ip)   # nur echte Fehlversuche zaehlen, nicht die erste Abfrage
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="dbus-openwb2"')
         self.send_header("Content-Type", "application/json")
@@ -420,7 +529,9 @@ class Handler(BaseHTTPRequestHandler):
                     user = b.get("username") or cur_mqtt.get("username", "")
                     pw = b.get("password") or cur_mqtt.get("password", "")
                     res = scan_openwb(b.get("broker_address"), b.get("broker_port", 1883),
-                                      user, pw, b.get("mqtt_root", "openWB"))
+                                      user, pw, b.get("mqtt_root", "openWB"),
+                                      tls=bool(b.get("tls")),
+                                      tls_insecure=bool(b.get("tls_insecure")))
                 self._send(200, json.dumps(res))
             elif self.path == "/api/save":
                 data = self._json_body()
@@ -643,13 +754,14 @@ PAGE = r"""<!doctype html>
     <div class="row">
       <div><label>Datenquelle (Transport)</label>
         <select id="transport" onchange="transportChanged()">
-          <option value="mqtt">MQTT (Standard, Port 1883)</option>
-          <option value="http">HTTP-SimpleAPI (bei openWB-Benutzerverwaltung)</option>
+          <option value="mqtt">MQTT (Standard, empfohlen)</option>
+          <option value="http">HTTP-SimpleAPI (langsamer Fallback)</option>
         </select></div>
     </div>
 
     <div id="mqttfields">
-      <p class="hint">MQTT-Broker der openWB (Port 1883) oder eines Ziel-Brokers einer MQTT-Br&uuml;cke.</p>
+      <p class="hint">MQTT-Broker der openWB: Port <b>1883</b> ohne Benutzerverwaltung,
+        Port <b>8883 mit TLS</b> bei aktiver openWB-Benutzerverwaltung.</p>
       <div class="row">
         <div><label>openWB IP / Hostname</label>
           <input id="broker_address" placeholder="192.168.1.50"></div>
@@ -660,19 +772,27 @@ PAGE = r"""<!doctype html>
         <div><label>Benutzer (optional)</label><input id="username"></div>
         <div><label>Passwort (optional)</label><input id="password" type="password"></div>
       </div>
+      <div class="switch">
+        <input type="checkbox" id="mqtt_tls" onchange="tlsChanged()">
+        <label for="mqtt_tls">TLS verwenden (Port 8883)</label>
+      </div>
+      <div class="switch" id="mqtt_tls_insecure_row" style="display:none">
+        <input type="checkbox" id="mqtt_tls_insecure">
+        <label for="mqtt_tls_insecure">Zertifikat nicht prüfen (nötig beim selbstsignierten Zertifikat der openWB)</label>
+      </div>
       <p class="note">Nutzt die stabile <b>openWB-SimpleAPI</b> (<code>openWB/simpleAPI/…</code>) –
-        in aktuellen openWB-2-Versionen immer aktiv, keine Einstellung nötig. Wird beim
-        Scan nichts gefunden, ist die openWB vermutlich zu alt → bitte aktualisieren.
-        Bei aktiver openWB-<b>Benutzerverwaltung</b> hier einfach <b>Benutzer/Passwort</b>
-        eintragen (der MQTT-Zugriff wird dann per ACL geregelt).</p>
+        in aktuellen openWB-2-Versionen immer aktiv. <b>Ohne</b> Benutzerverwaltung: Port 1883,
+        keine Zugangsdaten. <b>Mit</b> openWB-Benutzerverwaltung ist Port 1883 geschlossen:
+        Port <b>8883</b>, <b>TLS</b> an, „Zertifikat nicht prüfen" an, dazu openWB-Benutzer und
+        Passwort. Für die <b>Steuerung</b> über MQTT braucht dieser Benutzer in der openWB die
+        Rolle mit Vollzugriff.</p>
     </div>
 
     <div id="httpfields" style="display:none">
-      <p class="hint">HTTP-SimpleAPI der openWB. <b>Langsamer Fallback</b> – HTTP braucht
-        pro Abfrage ~1–2,5 s (Prozess-Spawn in der openWB), daher Poll-Intervall hoch
-        halten (30 s+). <b>Empfehlung bei aktiver Benutzerverwaltung: stattdessen MQTT
-        mit Zugangsdaten</b> (oben Datenquelle „MQTT", openWB-Benutzer/Passwort eintragen).
-        MQTT und HTTP sind in der openWB immer beide aktiv. <b>Experimentell.</b></p>
+      <p class="hint">HTTP-SimpleAPI der openWB – <b>langsamer Fallback</b>: Die Werte werden
+        nur alle 30 s abgefragt statt sofort gemeldet. Empfohlen bleibt MQTT. Bei aktiver
+        openWB-Benutzerverwaltung leitet die openWB auf <b>https</b> um: Schema „https",
+        Authentifizierung „Benutzer/Passwort", Zertifikatsprüfung aus.</p>
       <div class="row">
         <div><label>openWB IP / Hostname</label>
           <input id="http_host" placeholder="192.168.1.50"></div>
@@ -687,7 +807,7 @@ PAGE = r"""<!doctype html>
           <select id="http_auth_mode" onchange="transportChanged()">
             <option value="none">keine</option>
             <option value="userpass">Benutzer/Passwort</option>
-            <option value="token">Bearer-Token</option>
+            <option value="token">Bearer-Token (nur ältere openWB)</option>
           </select></div>
       </div>
       <div class="row" id="http_userpass">
@@ -701,10 +821,6 @@ PAGE = r"""<!doctype html>
         <input type="checkbox" id="http_verify_tls" checked>
         <label for="http_verify_tls">TLS-Zertifikat prüfen (bei selbstsigniertem Zertifikat deaktivieren)</label>
       </div>
-      <p class="note">Bei aktiver openWB-Benutzerverwaltung bleibt MQTT erreichbar – der
-        Zugriff wird dann per ACL geregelt. Trag dafür einfach deine openWB-Zugangsdaten
-        unter Datenquelle „MQTT" ein; das ist der <b>empfohlene, schnellere Weg</b> (push
-        statt polling). HTTP ist nur ein langsamer Fallback.</p>
     </div>
 
     <div class="bar"><button class="ghost" onclick="scan()">&#128246;&nbsp; openWB scannen</button></div>
@@ -780,7 +896,8 @@ PAGE = r"""<!doctype html>
       <label for="web_disable">Passwortschutz deaktivieren</label>
     </div>
     <p class="note">Sch&uuml;tzt dieses Web-Interface per Login (HTTP Basic Auth).
-      Das Passwort wird nur als SHA-256-Hash gespeichert.
+      Das Passwort wird nur als gesalzener Hash (PBKDF2) gespeichert; nach 5 Fehlversuchen
+      ist die Anmeldung von dieser Adresse 60 s gesperrt.
       Passwort vergessen? Per SSH in <code>config.ini</code> unter
       <code>[WEB] password_hash</code> leeren.</p>
   </div>
@@ -847,6 +964,9 @@ async function load(){
     : "🔓 Kein Passwortschutz – Interface ist im Netzwerk offen zugänglich.";
   $("secstate").style.color = prot ? "var(--ok)" : "var(--muted)";
   if($("broker_address").value==="IP_ADDR_OR_FQDN") $("broker_address").value="";
+  $("mqtt_tls").checked=g("MQTT","tls_enabled","0")==="1";
+  $("mqtt_tls_insecure").checked=g("MQTT","tls_insecure","0")==="1";
+  tlsChanged(true);
   // HTTP-Transport laden
   $("transport").value=g("SOURCE","transport","mqtt");
   $("http_host").value=g("HTTP","host","");
@@ -872,9 +992,18 @@ function transportChanged(){
   $("http_userpass").style.display = (mode==="userpass") ? "flex" : "none";
   $("http_tokenrow").style.display = (mode==="token") ? "flex" : "none";
 }
+// Zusatzoption nur bei aktivem TLS zeigen; beim Einschalten sinnvoll vorbelegen
+function tlsChanged(initial){
+  const on = $("mqtt_tls").checked;
+  $("mqtt_tls_insecure_row").style.display = on ? "flex" : "none";
+  if(initial===true) return;
+  if(on){ $("mqtt_tls_insecure").checked = true;
+          if($("broker_port").value==="1883") $("broker_port").value="8883"; }
+  else if($("broker_port").value==="8883") $("broker_port").value="1883";
+}
 function collect(){
-  // Nur Felder senden, die das UI wirklich steuert. Alles andere (tls_enabled,
-  // timeout, nominal_voltage, port, MQTT-/HTTP-Passwort) bleibt serverseitig erhalten.
+  // Nur Felder senden, die das UI wirklich steuert. Alles andere (timeout,
+  // nominal_voltage, port, MQTT-/HTTP-Passwort) bleibt serverseitig erhalten.
   return {
     DEFAULT:{logging:$("logging").value, device_name:$("device_name").value,
       device_instance:$("device_instance").value},
@@ -885,7 +1014,9 @@ function collect(){
       new_password:$("web_new_password").value, disable:$("web_disable").checked},
     MQTT:{broker_address:$("broker_address").value, broker_port:$("broker_port").value,
       username:$("username").value, password:$("password").value,
-      mqtt_root:$("mqtt_root").value},
+      mqtt_root:$("mqtt_root").value,
+      tls_enabled:$("mqtt_tls").checked?"1":"0",
+      tls_insecure:$("mqtt_tls_insecure").checked?"1":"0"},
     SOURCE:{transport:$("transport").value},
     HTTP:{host:$("http_host").value, scheme:$("http_scheme").value,
       port:$("http_port").value, path:$("http_path").value,
@@ -905,7 +1036,8 @@ async function scan(){
        verify_tls:$("http_verify_tls").checked}
     : {transport:"mqtt", broker_address:$("broker_address").value,
        broker_port:$("broker_port").value, username:$("username").value,
-       password:$("password").value, mqtt_root:$("mqtt_root").value};
+       password:$("password").value, mqtt_root:$("mqtt_root").value,
+       tls:$("mqtt_tls").checked, tls_insecure:$("mqtt_tls_insecure").checked};
   try{
     const r = await postJSON("/api/scan", body);
     if(!r.ok){ msg("Scan fehlgeschlagen: "+(r.error||"?"),"m-err");
@@ -918,8 +1050,9 @@ async function scan(){
       const chg=isTrue(d.charge_state)?"lädt":"steht";
       const soc = (d.soc!==null&&d.soc!==undefined)?`${Math.round(Number(d.soc)||0)} %`:"kein SoC";
       const pw = Number(d.power)||0, cur = Number(d.evse_current)||0;
+      const nm = d.name ? ` <small style="color:var(--muted)">· ${esc(d.name)}</small>` : "";
       h+=`<div class="cp" data-id="${esc(id)}">
-        <div><b>Ladepunkt ${esc(id)}</b><br>
+        <div><b>Ladepunkt ${esc(id)}</b>${nm}<br>
         <small>${pw} W &middot; ${plug} &middot; ${chg} &middot; Soll ${cur} A &middot; SoC: ${soc}</small></div>
         <small>&rsaquo;</small></div>`; }
     $("scanresult").innerHTML=h;

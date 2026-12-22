@@ -16,8 +16,10 @@ Konfiguration bequem ueber das mitgelieferte Web-Interface (webconfig.py).
 """
 
 import os
+import ssl
 import sys
 import json
+import threading
 import logging
 import platform
 import configparser
@@ -38,6 +40,8 @@ except ImportError:
 sys.path.insert(1, os.path.join(HERE, "ext", "velib_python"))
 import dbus  # noqa: E402
 from vedbus import VeDbusService  # noqa: E402
+from openwb_logic import (ANY_MODE_TO_MODE, STATUS_TEXT, Session,  # noqa: E402
+                          status_code, truthy)
 
 
 def make_mqtt_client(client_id):
@@ -75,17 +79,36 @@ def _fatal(msg):
     sys.exit(1)
 
 
+def read_version():
+    """Version aus der version-Datei (eine Quelle fuer Treiber, Web-Interface, Release)."""
+    try:
+        with open(os.path.join(HERE, "version")) as fh:
+            return fh.read().strip().lstrip("v") or "?"
+    except OSError:
+        return "?"
+
+
+VERSION = read_version()
+
+
 def load_config():
     if not os.path.exists(CONFIG_FILE):
         _fatal("config.ini nicht gefunden. config.sample.ini kopieren oder das Web-Interface verwenden.")
     cfg = configparser.ConfigParser()
     try:
         cfg.read(CONFIG_FILE)
-        broker = cfg["MQTT"]["broker_address"]
-    except (configparser.Error, KeyError) as e:
-        _fatal("config.ini ist defekt oder unvollstaendig (%s)." % e)
-    if broker in ("", "IP_ADDR_OR_FQDN"):
-        _fatal("Broker-Adresse ist noch nicht konfiguriert.")
+    except configparser.Error as e:
+        _fatal("config.ini ist defekt (%s)." % e)
+    transport = (cfg["SOURCE"].get("transport", "mqtt").strip().lower()
+                 if cfg.has_section("SOURCE") else "mqtt")
+    if transport == "http":
+        # Beim HTTP-Transport wird kein MQTT-Broker gebraucht
+        if not (cfg.has_section("HTTP") and cfg["HTTP"].get("host", "").strip()):
+            _fatal("transport = http, aber [HTTP] host ist nicht gesetzt.")
+    else:
+        broker = cfg["MQTT"].get("broker_address", "") if cfg.has_section("MQTT") else ""
+        if broker in ("", "IP_ADDR_OR_FQDN"):
+            _fatal("Broker-Adresse ist noch nicht konfiguriert.")
     return cfg
 
 
@@ -104,29 +127,32 @@ log = logging.getLogger("dbus-openwb2")
 # Konfig-Werte
 # --------------------------------------------------------------------------
 try:
-    MQTT_ROOT      = config["MQTT"].get("mqtt_root", "openWB").rstrip("/")
-    BROKER_ADDR    = config["MQTT"]["broker_address"]
-    BROKER_PORT    = int(config["MQTT"].get("broker_port", "1883"))
-    MQTT_USER      = config["MQTT"].get("username", "") or None
-    MQTT_PASS      = config["MQTT"].get("password", "") or None
-    TLS_ENABLED    = config["MQTT"].get("tls_enabled", "0") == "1"
+    _mqtt = config["MQTT"] if config.has_section("MQTT") else {}
+    MQTT_ROOT      = _mqtt.get("mqtt_root", "openWB").rstrip("/")
+    BROKER_ADDR    = _mqtt.get("broker_address", "")
+    BROKER_PORT    = int(_mqtt.get("broker_port", "1883"))
+    MQTT_USER      = _mqtt.get("username", "") or None
+    MQTT_PASS      = _mqtt.get("password", "") or None
+    TLS_ENABLED    = _mqtt.get("tls_enabled", "0") == "1"
+    # Zertifikat nicht pruefen (openWB nutzt ein selbstsigniertes Zertifikat)
+    TLS_INSECURE   = _mqtt.get("tls_insecure", "0") == "1"
 
-    # Transport: 'mqtt' (Standard) oder 'http' (optional, bei openWB-Benutzerverwaltung)
+    # Transport: 'mqtt' (Standard) oder 'http' (optionaler, langsamerer Fallback)
     TRANSPORT = (config["SOURCE"].get("transport", "mqtt").strip().lower()
                  if config.has_section("SOURCE") else "mqtt")
     if TRANSPORT not in ("mqtt", "http"):
         TRANSPORT = "mqtt"
     _http = config["HTTP"] if config.has_section("HTTP") else {}
-    HTTP_HOST       = _http.get("host", "") if hasattr(_http, "get") else ""
-    HTTP_SCHEME     = (_http.get("scheme", "http") if HTTP_HOST else "http")
-    HTTP_PORT       = _http.get("port", "") if HTTP_HOST else ""
-    HTTP_PATH       = _http.get("path", "/openWB/simpleAPI/simpleapi.php") if HTTP_HOST else "/openWB/simpleAPI/simpleapi.php"
-    HTTP_AUTH       = _http.get("auth_mode", "none") if HTTP_HOST else "none"
-    HTTP_TOKEN      = _http.get("token", "") if HTTP_HOST else ""
-    HTTP_USER       = _http.get("username", "") if HTTP_HOST else ""
-    HTTP_PASS       = _http.get("password", "") if HTTP_HOST else ""
-    HTTP_VERIFY     = (_http.get("verify_tls", "1") == "1") if HTTP_HOST else True
-    HTTP_POLL       = int(_http.get("poll_interval", "30")) if HTTP_HOST else 30
+    HTTP_HOST   = _http.get("host", "").strip()
+    HTTP_SCHEME = _http.get("scheme", "http")
+    HTTP_PORT   = _http.get("port", "")
+    HTTP_PATH   = _http.get("path", "/openWB/simpleAPI/simpleapi.php")
+    HTTP_AUTH   = _http.get("auth_mode", "none")
+    HTTP_TOKEN  = _http.get("token", "")
+    HTTP_USER   = _http.get("username", "")
+    HTTP_PASS   = _http.get("password", "")
+    HTTP_VERIFY = _http.get("verify_tls", "1") == "1"
+    HTTP_POLL   = max(5, int(_http.get("poll_interval", "30") or 30))
 
     # Ladepunkt-IDs koennen als Liste angegeben werden: "1" oder "1,2"
     CP_IDS = [int(x) for x in str(config["WALLBOX"].get("chargepoint_id", "1")).replace(" ", "").split(",") if x]
@@ -146,30 +172,13 @@ except (ValueError, KeyError) as e:
 if not CP_IDS:
     _fatal("Keine gueltige Ladepunkt-ID in [WALLBOX] chargepoint_id.")
 
-if TRANSPORT == "http" and not HTTP_HOST:
-    _fatal("transport = http, aber [HTTP] host ist nicht gesetzt.")
-
 if TRANSPORT == "http":
     CONN_STR = "openWB SimpleAPI HTTP %s" % HTTP_HOST
+    # Der Watchdog darf beim Polling nicht kuerzer sein als einige Poll-Intervalle
+    if TIMEOUT:
+        TIMEOUT = max(TIMEOUT, 3 * HTTP_POLL + 30)
 else:
     CONN_STR = "openWB SimpleAPI %s:%d" % (BROKER_ADDR, BROKER_PORT)
-
-if TRANSPORT == "http" and not HTTP_HOST:
-    _fatal("transport = http, aber [HTTP] host ist nicht gesetzt.")
-
-
-# chargemode  ->  Venus /Mode  (0=Manuell, 1=Auto, 2=Zeitplan).
-# Die SimpleAPI reicht den chargemode-LESEwert unveraendert durch (internes
-# Vokabular, z. B. "pv_charging"); die SET-Topics akzeptieren zusaetzlich die
-# Kurzform (instant/pv/eco/stop/target). Beide Vokabeln abdecken:
-ANY_MODE_TO_MODE = {
-    "instant_charging": 0, "stop": 0, "standby": 0,
-    "pv_charging": 1, "eco_charging": 1,
-    "scheduled_charging": 2, "time_charging": 2,
-    "instant": 0, "pv": 1, "eco": 1, "target": 2,
-}
-# chargemodes, bei denen auf PV-Ueberschuss gewartet wird (Status "Warte auf Sonne")
-PV_MODES = ("pv_charging", "eco_charging", "pv", "eco")
 
 # formatting callbacks
 _kwh = lambda p, v: "%.2f kWh" % v
@@ -203,11 +212,8 @@ class ChargePoint:
         self.charge = 0
         self.chargemode = "stop"
         self.soc = None
-        # Ladesitzung (seit Anstecken): Basiswert fuer Session/Energy
-        self.session_base_imported = None
-        # Reine Ladezeit (/ChargingTime): laeuft nur waehrend charge_state aktiv ist
-        self.charge_seconds = 0.0
-        self.charge_since = None
+        # Ladesitzung seit Anstecken (Energie + reine Ladezeit), siehe openwb_logic
+        self.session = Session()
         self.last_msg = 0.0
 
         self.topics = self._topics_simple(cp_id)
@@ -246,13 +252,13 @@ class ChargePoint:
             else dbus.SystemBus(private=True)
         svc = VeDbusService(sn, bus=bus)
         svc.add_path("/Mgmt/ProcessName", __file__)
-        svc.add_path("/Mgmt/ProcessVersion", "2.1.1 auf Python " + platform.python_version())
+        svc.add_path("/Mgmt/ProcessVersion", VERSION + " auf Python " + platform.python_version())
         svc.add_path("/Mgmt/Connection", CONN_STR)
         svc.add_path("/DeviceInstance", self.instance)
         svc.add_path("/ProductId", 0xC024)
         svc.add_path("/ProductName", "openWB 2.x")
         svc.add_path("/CustomName", self.name, writeable=True)
-        svc.add_path("/FirmwareVersion", "2.0")
+        svc.add_path("/FirmwareVersion", VERSION)
         svc.add_path("/HardwareVersion", 2)
         svc.add_path("/Serial", "openwb2-cp%d" % self.id)
         svc.add_path("/Connected", 1)
@@ -310,11 +316,11 @@ class ChargePoint:
         self.svc["/SetCurrent"] = round(self.evse_current, 1)
 
     def _t_plug(self, p):
-        self.plug = _bool(p)
+        self.plug = 1 if truthy(p) else 0
         self._status()
 
     def _t_charge(self, p):
-        self.charge = _bool(p)
+        self.charge = 1 if truthy(p) else 0
         self._status()
 
     def _t_soc_plain(self, p):
@@ -371,9 +377,9 @@ class ChargePoint:
             self.soc = _f(d["soc"])
             self.svc["/Soc"] = round(self.soc, 0)
         if d.get("plug_state") is not None:
-            self.plug = 1 if _truthy(d["plug_state"]) else 0
+            self.plug = 1 if truthy(d["plug_state"]) else 0
         if d.get("charge_state") is not None:
-            self.charge = 1 if _truthy(d["charge_state"]) else 0
+            self.charge = 1 if truthy(d["charge_state"]) else 0
         if d.get("chargemode"):
             self.chargemode = str(d["chargemode"]).strip().lower()
             self.svc["/Mode"] = ANY_MODE_TO_MODE.get(self.chargemode, 0)
@@ -386,61 +392,20 @@ class ChargePoint:
         self.svc["/Ac/L3/Power"] = round(pw[2], 1)
 
     def _status(self):
-        # Venus EVCS /Status: 0=getrennt, 1=verbunden, 2=laedt, 4=Warte auf Sonne
-        if not self.plug:
-            st = 0
-        elif self.charge:
-            st = 2
-        elif self.chargemode in PV_MODES:
-            st = 4  # Waiting for sun (PV-Ueberschuss abwarten)
-        else:
-            st = 1
-        self.svc["/Status"] = st
+        self.svc["/Status"] = status_code(self.plug, self.charge, self.chargemode)
         self.svc["/StartStop"] = 1 if self.charge else 0
         self._update_session()
 
-    def _charging_time(self):
-        """Reine Ladezeit fuer /ChargingTime.
-
-        Zaehlt nur, waehrend tatsaechlich geladen wird (plug_state UND charge_state),
-        und akkumuliert ueber Ladepausen hinweg. Nur-angesteckt (ohne Laden) laesst
-        die Ladezeit stehen; dafuer gibt es /Session/Time (Dauer seit Anstecken).
-        """
-        now = time()
-        charging = bool(self.plug and self.charge)
-        if charging and self.charge_since is None:
-            self.charge_since = now
-        elif not charging and self.charge_since is not None:
-            self.charge_seconds += now - self.charge_since
-            self.charge_since = None
-        running = (now - self.charge_since) if self.charge_since is not None else 0.0
-        return int(self.charge_seconds + running)
-
     def _update_session(self):
-        """Sitzung seit Anstecken. Speist /Session/Energy, /Session/Time, /ChargingTime.
+        """Speist /Session/Energy, /Session/Time und /ChargingTime.
 
-        WICHTIG: Die Venus-EVCS-Anzeige ("Ladezeit") liest /Session/Time (Kachel und
-        Detailseite, siehe gui-v2 EvcsWidget/EvCharger). /ChargingTime wird von der
-        GUI nicht angezeigt. Damit die angezeigte Ladezeit NICHT schon beim blossen
-        Anstecken hochzaehlt, sondern nur waehrend tatsaechlich geladen wird, speisen
-        wir /Session/Time (und /ChargingTime) aus der reinen Ladezeit _charging_time().
+        Die Venus-EVCS-Anzeige ("Ladezeit") liest /Session/Time (gui-v2), daher
+        kommt dort die reine Ladezeit hinein. Nicht angesteckt -> None ("--").
         """
-        if not self.plug:
-            # getrennt -> keine Sitzung (Kachel zeigt "--")
-            self.session_base_imported = None
-            self.charge_seconds = 0.0
-            self.charge_since = None
-            self.svc["/Session/Energy"] = None
-            self.svc["/Session/Time"] = None
-            self.svc["/ChargingTime"] = 0
-            return
-        if self.session_base_imported is None:
-            self.session_base_imported = self.imported
-        kwh = max(0.0, self.imported - self.session_base_imported) / 1000.0
-        ct = self._charging_time()
-        self.svc["/Session/Energy"] = round(kwh, 3)
-        self.svc["/Session/Time"] = ct
-        self.svc["/ChargingTime"] = ct
+        kwh, secs = self.session.update(self.plug, self.charge, self.imported)
+        self.svc["/Session/Energy"] = kwh
+        self.svc["/Session/Time"] = secs
+        self.svc["/ChargingTime"] = secs or 0
 
     def tick(self):
         idx = (self.svc["/UpdateIndex"] + 1) % 256
@@ -448,8 +413,7 @@ class ChargePoint:
         self._update_session()
 
     def snapshot(self):
-        st = {0: "Getrennt", 1: "Verbunden", 2: "Laedt",
-              4: "Warte auf Sonne"}.get(self.svc["/Status"], "?")
+        st = STATUS_TEXT.get(self.svc["/Status"], "?")
         sess = self.svc["/Session/Energy"]
         return {
             "id": self.id, "instance": self.instance, "name": self.name,
@@ -468,28 +432,34 @@ class ChargePoint:
         return max(6, min(int(round(float(amp))), MAX_CURRENT))
 
     def cmd_startstop(self, value):
-        mode = "instant" if value == 1 else "stop"
-        if self.http is not None:
-            self.http.set_chargemode(self.id, mode)
-            log.info("STEUERUNG LP%d -> HTTP chargemode = %s", self.id, mode)
-        else:
-            self._pub("%s/simpleAPI/set/chargepoint/%d/chargemode" % (MQTT_ROOT, self.id), mode)
+        self._set_chargemode("instant" if value == 1 else "stop")
+
+    def cmd_mode(self, value):
+        self._set_chargemode({0: "instant", 1: "pv", 2: "target"}.get(value, "instant"))
 
     def cmd_setcurrent(self, value):
         amp = self._clamp_current(value)
         if self.http is not None:
-            self.http.set_current(self.id, amp)
-            log.info("STEUERUNG LP%d -> HTTP chargecurrent = %s", self.id, amp)
+            self._http_async("chargecurrent = %s" % amp, self.http.set_current, self.id, amp)
         else:
             self._pub("%s/simpleAPI/set/chargepoint/%d/chargecurrent" % (MQTT_ROOT, self.id), str(amp))
 
-    def cmd_mode(self, value):
-        mode = {0: "instant", 1: "pv", 2: "target"}.get(value, "instant")
+    def _set_chargemode(self, mode):
         if self.http is not None:
-            self.http.set_chargemode(self.id, mode)
-            log.info("STEUERUNG LP%d -> HTTP chargemode = %s", self.id, mode)
+            self._http_async("chargemode = %s" % mode, self.http.set_chargemode, self.id, mode)
         else:
             self._pub("%s/simpleAPI/set/chargepoint/%d/chargemode" % (MQTT_ROOT, self.id), mode)
+
+    def _http_async(self, what, fn, *args):
+        """HTTP-Befehl im eigenen Thread: eine Abfrage dauert bis zu einigen
+        Sekunden und darf die D-Bus-Hauptschleife nicht anhalten."""
+        def run():
+            try:
+                fn(*args)
+                log.info("STEUERUNG LP%d -> HTTP %s", self.id, what)
+            except Exception as e:  # noqa: BLE001
+                log.error("STEUERUNG LP%d -> HTTP %s fehlgeschlagen: %s", self.id, what, e)
+        threading.Thread(target=run, daemon=True).start()
 
     def _pub(self, topic, payload):
         self.client.publish(topic, payload, qos=0, retain=False)
@@ -504,19 +474,6 @@ def _f(payload, default=0.0):
         return float(payload)
     except (ValueError, TypeError):
         return default
-
-
-def _bool(payload):
-    return 1 if payload.decode("utf-8", "ignore").strip().lower() in ("1", "true") else 0
-
-
-def _truthy(v):
-    """Wahrheitswert aus bool/int/float/str (HTTP-Transport)."""
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return v != 0
-    return str(v).strip().lower() in ("1", "true", "on", "yes")
 
 
 chargepoints = {}   # cp_id -> ChargePoint
@@ -551,7 +508,8 @@ def on_connect(cli, userdata, flags, rc):
         cli.subscribe([(t, 0) for t in topic_index])
         log.info("Abonniert: %d Ladepunkt(e), %d Topics", len(chargepoints), len(topic_index))
     else:
-        log.error("MQTT-Connect fehlgeschlagen, rc=%s", rc)
+        log.error("MQTT-Anmeldung abgelehnt (rc=%s%s)", rc,
+                  " - Benutzer/Passwort oder Berechtigung pruefen" if rc in (4, 5) else "")
 
 
 def on_disconnect(cli, userdata, rc):
@@ -589,22 +547,42 @@ def write_status():
         log.debug("status.json konnte nicht geschrieben werden: %s", e)
 
 
-def http_poll():
-    """HTTP-Transport: pollt alle Ladepunkte ueber die HTTP-SimpleAPI."""
-    try:
-        for cp in chargepoints.values():
+def http_poll_loop():
+    """HTTP-Transport: pollt alle Ladepunkte in einem eigenen Thread.
+
+    Die Abfragen dauern (v. a. bei aelteren openWB) jeweils Sekunden und duerfen
+    die D-Bus-Hauptschleife nicht anhalten. Die Werte werden per GLib.idle_add in
+    die Hauptschleife gereicht; nur dort wird auf den D-Bus geschrieben.
+    """
+    last_error = {}
+    while True:
+        for cp in list(chargepoints.values()):
             try:
                 d = http.read_chargepoint(cp.id)
-                if d:
-                    cp.update_from_http(d)
-                else:
-                    log.debug("HTTP: keine Daten fuer LP%d", cp.id)
+                if d is None:
+                    raise ValueError("Antwort enthaelt keine Daten fuer diesen Ladepunkt")
+                if not d.get("exists") and last_error.get(cp.id) != "unknown":
+                    log.warning("HTTP: die openWB kennt keinen Ladepunkt %d "
+                                "(Ladepunkt-ID in der Konfiguration pruefen).", cp.id)
+                    last_error[cp.id] = "unknown"
+                elif d.get("exists"):
+                    last_error.pop(cp.id, None)
+                GLib.idle_add(_apply_http, cp, d)
             except Exception as e:  # noqa: BLE001
-                log.warning("HTTP-Poll LP%d fehlgeschlagen: %s", cp.id, e)
+                msg = str(e)
+                if last_error.get(cp.id) != msg:   # nicht bei jedem Poll erneut loggen
+                    log.warning("HTTP-Poll LP%d fehlgeschlagen: %s", cp.id, msg)
+                    last_error[cp.id] = msg
+        sleep(HTTP_POLL)
+
+
+def _apply_http(cp, d):
+    try:
+        cp.update_from_http(d)
     except Exception:  # noqa: BLE001
         et, eo, tb = sys.exc_info()
-        log.error("Fehler in http_poll(): %r (Zeile %s)", eo, tb.tb_lineno)
-    return True  # Timer bleibt aktiv
+        log.error("Fehler beim Uebernehmen der HTTP-Daten: %r (Zeile %s)", eo, tb.tb_lineno)
+    return False  # idle-Callback nur einmal ausfuehren
 
 
 def periodic():
@@ -648,11 +626,16 @@ def main():
         client.on_connect = on_connect
         client.on_disconnect = on_disconnect
         client.on_message = on_message
-        if MQTT_USER and MQTT_PASS:
+        if MQTT_USER:
             client.username_pw_set(MQTT_USER, MQTT_PASS)
         if TLS_ENABLED:
-            client.tls_set(tls_version=2)
-        log.info("Transport: MQTT %s:%d", BROKER_ADDR, BROKER_PORT)
+            if TLS_INSECURE:
+                client.tls_set(cert_reqs=ssl.CERT_NONE)
+                client.tls_insecure_set(True)
+            else:
+                client.tls_set()
+        log.info("Transport: MQTT %s:%d%s", BROKER_ADDR, BROKER_PORT,
+                 " (TLS)" if TLS_ENABLED else "")
 
     # Ladepunkte anlegen (ein Service je ID, Instanz fortlaufend)
     for i, cp_id in enumerate(CP_IDS):
@@ -667,9 +650,7 @@ def main():
     log.info("openWB SimpleAPI | Steuerung: %s", "AN" if CONTROL_ENABLED else "AUS")
 
     if TRANSPORT == "http":
-        # erster Poll sofort, danach im Intervall
-        http_poll()
-        GLib.timeout_add_seconds(max(2, HTTP_POLL), http_poll)
+        threading.Thread(target=http_poll_loop, daemon=True).start()
     else:
         # connect_async + loop_start: paho verbindet selbststaendig mit Backoff und
         # blockiert/craeshet nicht, wenn die openWB beim Start (noch) nicht erreichbar ist

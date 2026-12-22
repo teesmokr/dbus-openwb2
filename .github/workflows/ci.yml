@@ -19,10 +19,13 @@ jobs:
         run: pip install pyflakes
 
       - name: Python syntax check
-        run: python -m py_compile dbus-openwb2.py webconfig.py
+        run: python -m py_compile dbus-openwb2.py webconfig.py openwb_http.py openwb_logic.py tests/*.py
 
       - name: Pyflakes
-        run: python -m pyflakes dbus-openwb2.py webconfig.py
+        run: python -m pyflakes dbus-openwb2.py webconfig.py openwb_http.py openwb_logic.py tests/
+
+      - name: Tests
+        run: python -m unittest discover -s tests -v
 
       - name: Shell syntax check
         run: |
