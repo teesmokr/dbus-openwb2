@@ -18,7 +18,7 @@ Was funktioniert nicht?
 **Konfiguration**
 - Anzahl Ladepunkte:
 - Steuerung aktiv (ja/nein):
-- Verbindung: direkt zu openWB:1883 / MQTT-Brücke
+- Verbindung: MQTT 1883 / MQTT 8883 (TLS, Benutzerverwaltung) / HTTP / MQTT-Brücke
 
 **Log**
 Ausgabe von:
